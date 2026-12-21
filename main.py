@@ -1,0 +1,168 @@
+"""Roni voice-agent LLM backend.
+
+Keys live ONLY in server environment variables (Render dashboard):
+  GEMINI_API_KEY  -> Google Gemini (preferred)
+  GROQ_API_KEY    -> Groq (fallback provider)
+Never put a key in frontend code or chat.
+"""
+import os
+import time
+from collections import defaultdict, deque
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://ronimahabub2021.github.io,http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",") if o.strip()
+]
+
+RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))
+_hits: dict[str, deque] = defaultdict(deque)
+
+app = FastAPI(title="Roni Voice LLM Backend")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+class Turn(BaseModel):
+    role: str = "User"
+    text: str = ""
+
+
+class ChatIn(BaseModel):
+    message: str = Field(..., min_length=1, max_length=1000)
+    lang: str = "en"
+    history: list[Turn] = []
+    emotion: str = "neutral"
+    name: str = ""
+
+
+def system_prompt(lang: str, emotion: str, name: str) -> str:
+    language = "Bangla script" if lang == "bn" else "English"
+    return (
+        "You are Roni's warm, polite female voice assistant on his portfolio. "
+        "Talk like a caring human, never like a robot: natural conversational "
+        "tone, short spoken sentences, an occasional soft filler used sparingly. "
+        f"Reply only in {language}, mirroring the client. Max 60 words, no "
+        "markdown, no URLs, no lists — this will be spoken aloud. "
+        f"Client emotion right now: {emotion}. Be empathetic: frustrated -> "
+        "apologize and reassure; urgent -> quick and clear; sad/worried -> "
+        "gentle; confused -> simple step by step; happy -> share the joy. "
+        + (f"Client name is {name}; address them by name occasionally. " if name else "")
+        + "Facts only: Md. Roni Mahabub, AI Engineer & AI Automation Engineer, "
+        "Bangladesh, remote worldwide. Services: AI agents, n8n+FastAPI "
+        "automation, RAG assistants, chatbots, voice agents, Python backends, "
+        "API integration, AI training. Projects: Automation Platform, "
+        "Enterprise RAG Assistant (local TF-IDF), Bangla Voice Agent, Data "
+        "Analyst, ShopBD — live demos on the portfolio, demo data labelled. "
+        "Experience 3-4 years training, 300+ students, AI Trainer at "
+        "e-Learning & Earning Ltd, BSc CSE Varendra University, NSDA Level 6 "
+        "AI/ML. Never invent a price: pricing is a personal quote after a "
+        "brief. Booking/contact handoff: WhatsApp 01305-826058, email "
+        "ronimahabub2021@gmail.com. If unsure, say so and offer the handoff."
+    )
+
+
+def fallback_reply(lang: str) -> str:
+    if lang == "bn":
+        return ("দুঃখিত, এই মুহূর্তে আমি ঠিকমতো উত্তর দিতে পারছি না। "
+                "আপনি চাইলে WhatsApp-এ রনির সঙ্গে সরাসরি কথা বলতে পারেন, "
+                "নম্বরটি স্ক্রিনে দেওয়া আছে।")
+    return ("Sorry, I could not think of a good answer just now. "
+            "You can talk to Roni directly on WhatsApp — the button is on screen.")
+
+
+def rate_limited(ip: str) -> bool:
+    now = time.time()
+    q = _hits[ip]
+    while q and q[0] < now - 60:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        return True
+    q.append(now)
+    return False
+
+
+async def ask_gemini(system: str, history: list[Turn], message: str) -> str:
+    contents = []
+    for h in history[-6:]:
+        role = "model" if h.role.lower().startswith("assist") else "user"
+        if h.text.strip():
+            contents.append({"role": role, "parts": [{"text": h.text[:500]}]})
+    contents.append({"role": "user", "parts": [{"text": message}]})
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{GEMINI_MODEL}:generateContent")
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.post(
+            url,
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            json={
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 220, "temperature": 0.8},
+            },
+        )
+        r.raise_for_status()
+        data = r.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+
+async def ask_groq(system: str, history: list[Turn], message: str) -> str:
+    messages = [{"role": "system", "content": system}]
+    for h in history[-6:]:
+        role = "assistant" if h.role.lower().startswith("assist") else "user"
+        if h.text.strip():
+            messages.append({"role": role, "content": h.text[:500]})
+    messages.append({"role": "user", "content": message})
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            json={"model": GROQ_MODEL, "messages": messages,
+                  "max_tokens": 220, "temperature": 0.8},
+        )
+        r.raise_for_status()
+        data = r.json()
+    return data["choices"][0]["message"]["content"].strip()
+
+
+@app.get("/")
+def health():
+    return {"ok": True, "provider": "gemini" if GEMINI_API_KEY else
+            ("groq" if GROQ_API_KEY else "none — set GEMINI_API_KEY or GROQ_API_KEY")}
+
+
+@app.post("/chat")
+async def chat(body: ChatIn, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    if rate_limited(ip):
+        raise HTTPException(status_code=429, detail="Too many requests, please wait a minute.")
+    lang = "bn" if body.lang == "bn" else "en"
+    system = system_prompt(lang, body.emotion or "neutral", (body.name or "")[:60])
+    providers = []
+    if GEMINI_API_KEY:
+        providers.append(("gemini", ask_gemini))
+    if GROQ_API_KEY:
+        providers.append(("groq", ask_groq))
+    for name, fn in providers:
+        try:
+            reply = await fn(system, body.history, body.message.strip())
+            if reply:
+                return {"reply": reply[:700], "provider": name, "lang": lang}
+        except Exception:
+            continue  # try next provider, then honest fallback
+    return {"reply": fallback_reply(lang), "provider": "fallback", "lang": lang}
