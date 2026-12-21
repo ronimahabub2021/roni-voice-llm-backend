@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "15"))
 
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv(
@@ -106,7 +107,7 @@ async def ask_gemini(system: str, history: list[Turn], message: str) -> str:
     contents.append({"role": "user", "parts": [{"text": message}]})
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{GEMINI_MODEL}:generateContent")
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
         r = await client.post(
             url,
             headers={"x-goog-api-key": GEMINI_API_KEY},
@@ -128,7 +129,7 @@ async def ask_groq(system: str, history: list[Turn], message: str) -> str:
         if h.text.strip():
             messages.append({"role": role, "content": h.text[:500]})
     messages.append({"role": "user", "content": message})
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
         r = await client.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
@@ -142,8 +143,11 @@ async def ask_groq(system: str, history: list[Turn], message: str) -> str:
 
 @app.get("/")
 def health():
-    return {"ok": True, "provider": "gemini" if GEMINI_API_KEY else
-            ("groq" if GROQ_API_KEY else "none — set GEMINI_API_KEY or GROQ_API_KEY")}
+    chain = []
+    if GEMINI_API_KEY: chain.append({"provider":"gemini","model":GEMINI_MODEL})
+    if GROQ_API_KEY: chain.append({"provider":"groq","model":GROQ_MODEL})
+    return {"ok": True, "provider": chain[0]["provider"] if chain else "none — set GEMINI_API_KEY or GROQ_API_KEY",
+            "model": chain[0]["model"] if chain else None, "fallback_chain": chain}
 
 
 @app.post("/chat")
@@ -155,14 +159,16 @@ async def chat(body: ChatIn, request: Request):
     system = system_prompt(lang, body.emotion or "neutral", (body.name or "")[:60])
     providers = []
     if GEMINI_API_KEY:
-        providers.append(("gemini", ask_gemini))
+        providers.append(("gemini", GEMINI_MODEL, ask_gemini))
     if GROQ_API_KEY:
-        providers.append(("groq", ask_groq))
-    for name, fn in providers:
+        providers.append(("groq", GROQ_MODEL, ask_groq))
+    attempted=[]
+    for name, model, fn in providers:
+        attempted.append({"provider":name,"model":model})
         try:
             reply = await fn(system, body.history, body.message.strip())
             if reply:
-                return {"reply": reply[:700], "provider": name, "lang": lang}
+                return {"reply": reply[:700], "provider": name, "model": model, "attempted": attempted, "lang": lang}
         except Exception:
             continue  # try next provider, then honest fallback
-    return {"reply": fallback_reply(lang), "provider": "fallback", "lang": lang}
+    return {"reply": fallback_reply(lang), "provider": "fallback", "model": None, "attempted": attempted, "lang": lang}
