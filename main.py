@@ -30,15 +30,23 @@ TTS_MODELS = [m.strip() for m in os.getenv(
     "GEMINI_TTS_MODELS",
     "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts",
 ).split(",") if m.strip()]
-TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Aoede")  # soft, expressive female
+# Aoede is the warm primary voice. Kore is a firmer female fallback if Aoede
+# is unavailable for a model/project; both use the same human style direction.
+TTS_VOICES = [v.strip() for v in os.getenv(
+    "GEMINI_TTS_VOICES",
+    os.getenv("GEMINI_TTS_VOICE", "Aoede") + ",Kore",
+).split(",") if v.strip()]
+# De-duplicate while preserving order (env may already contain Kore).
+TTS_VOICES = list(dict.fromkeys(TTS_VOICES)) or ["Aoede", "Kore"]
+TTS_VOICE = TTS_VOICES[0]
 TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS", "30"))
 
-ALLOWED_ORIGINS = [
-    o.strip() for o in os.getenv(
-        "ALLOWED_ORIGINS",
-        "https://ronimahabub2021.github.io,http://localhost:8000,http://127.0.0.1:8000",
-    ).split(",") if o.strip()
-]
+# This is a public portfolio widget and may be opened from GitHub Pages, a
+# custom domain, localhost, or directly as a local file (Origin: null).
+# Restricting origins made /tts fail in those cases and the browser silently
+# fell back to its robotic built-in voice, so allow every origin. No cookies
+# or credentials are used; API keys remain server-side and rate limits apply.
+ALLOWED_ORIGINS = ["*"]
 
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))
 _hits: dict[str, deque] = defaultdict(deque)
@@ -47,8 +55,10 @@ app = FastAPI(title="Roni Voice LLM Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type"],
+    expose_headers=["X-TTS-Model", "X-TTS-Voice"],
 )
 
 
@@ -182,7 +192,8 @@ def health():
     if GROQ_API_KEY: chain.append({"provider":"groq","model":GROQ_MODEL})
     return {"ok": True, "provider": chain[0]["provider"] if chain else "none — set GEMINI_API_KEY or GROQ_API_KEY",
             "model": chain[0]["model"] if chain else None, "fallback_chain": chain,
-            "tts": {"models": TTS_MODELS, "voice": TTS_VOICE} if GEMINI_API_KEY else None}
+            "tts": {"models": TTS_MODELS, "voice": TTS_VOICE,
+                    "voices": TTS_VOICES} if GEMINI_API_KEY else None}
 
 
 @app.post("/chat")
@@ -228,22 +239,43 @@ def _wav_from_pcm(pcm: bytes, rate: int = 24000) -> bytes:
     return header + pcm
 
 
-async def ask_gemini_tts(text: str, lang: str, emotion: str, model: str) -> bytes:
-    style = (
-        "Speak as a warm, polite young Bangladeshi woman, natural and smooth "
-        "like a real human conversation, gentle smile in the voice, clear "
-        "Bangladeshi pronunciation. " if lang == "bn" else
-        "Speak as a warm, polite young Bangladeshi woman speaking English, "
-        "natural and smooth like a real human conversation, gentle smile "
-        "in the voice, soft Bangladeshi accent. ")
-    style += {
-        "frustrated": "Calm, apologetic and reassuring.",
-        "urgent": "Quick, clear and helpful.",
-        "sad": "Very gentle and caring.",
-        "confused": "Slow, clear and patient.",
-        "happy": "Bright and cheerful.",
-    }.get(emotion, "Friendly and relaxed.")
-    prompt = f"{style} Say exactly this, nothing more: {text}"
+def tts_style(lang: str, emotion: str, voice: str = "Aoede") -> str:
+    """Director notes for a genuine, warm human delivery (not an announcer)."""
+    language = (
+        "Bangla with a natural Bangladeshi accent and pronunciation"
+        if lang == "bn" else
+        "English with a soft, natural Bangladeshi accent"
+    )
+    # Aoede is softer/breezier; Kore is firmer. Give Kore a little extra
+    # warmth so the fallback does not suddenly sound stern or robotic.
+    voice_note = (
+        "Keep the delivery especially soft, smiling and affectionate."
+        if voice == "Kore" else
+        "Use your naturally soft, expressive and breezy tone."
+    )
+    emotion_note = {
+        "frustrated": "Be calm, apologetic and reassuring, like you truly care.",
+        "urgent": "Be quick and clear, but still kind and composed.",
+        "sad": "Be very gentle, caring and comforting.",
+        "confused": "Be slow, clear and patient, with reassuring pauses.",
+        "happy": "Be bright and joyful, with a warm smile and a tiny soft laugh where it fits naturally.",
+    }.get(emotion, "Be friendly, relaxed and welcoming.")
+    return (
+        "Perform this as a real, warm young Bangladeshi woman having a "
+        f"genuine conversation in {language}. {voice_note} Sound like a "
+        "kind human friend, never like a robot, newsreader or automated "
+        "announcement: audible gentle smile, warm breath, natural rhythm, "
+        "varied intonation, tiny natural pauses, and soft emphasis on the "
+        "important words. Let a very soft, natural chuckle colour the "
+        "greeting or happy moments only when it fits; do not force laughter "
+        f"and do not add any words. {emotion_note} "
+    )
+
+
+async def ask_gemini_tts(text: str, lang: str, emotion: str, model: str,
+                         voice: str = None) -> bytes:
+    voice = voice or TTS_VOICE
+    prompt = f"{tts_style(lang, emotion, voice)}Say exactly this, nothing more: {text}"
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{model}:generateContent")
     async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(TTS_TIMEOUT, connect=5.0)) as client:
@@ -256,7 +288,7 @@ async def ask_gemini_tts(text: str, lang: str, emotion: str, model: str) -> byte
                     "responseModalities": ["AUDIO"],
                     "speechConfig": {
                         "languageCode": "bn-BD" if lang == "bn" else "en-US",
-                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}},
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}},
                     },
                 },
             },
@@ -281,7 +313,6 @@ async def ask_gemini_tts(text: str, lang: str, emotion: str, model: str) -> byte
             except ValueError: pass
     return _wav_from_pcm(raw, rate)
 
-
 @app.post("/tts")
 async def tts(body: TtsIn, request: Request):
     ip = request.client.host if request.client else "unknown"
@@ -292,19 +323,25 @@ async def tts(body: TtsIn, request: Request):
     lang = "bn" if body.lang == "bn" else "en"
     text = " ".join(body.text.split())[:700]
     last = "error"
-    for model in TTS_MODELS:
-        try:
-            audio = await ask_gemini_tts(text, lang, body.emotion or "neutral", model)
-            return Response(content=audio, media_type="audio/wav",
-                            headers={"X-TTS-Model": model, "X-TTS-Voice": TTS_VOICE,
-                                     "Cache-Control": "no-store"})
-        except ProviderError as e:
-            last = e.status
-            continue
-        except httpx.TimeoutException:
-            last = "timeout"
-            continue
-        except Exception:
-            last = "error"
-            continue
+    # Try the warm Aoede voice across models first, then Kore as a genuine
+    # female fallback. This avoids one unavailable voice forcing the
+    # browser's robotic speechSynthesis voice.
+    for voice in TTS_VOICES:
+        for model in TTS_MODELS:
+            try:
+                audio = await ask_gemini_tts(
+                    text, lang, body.emotion or "neutral", model, voice)
+                return Response(content=audio, media_type="audio/wav",
+                                headers={"X-TTS-Model": model,
+                                         "X-TTS-Voice": voice,
+                                         "Cache-Control": "no-store"})
+            except ProviderError as e:
+                last = e.status
+                continue
+            except httpx.TimeoutException:
+                last = "timeout"
+                continue
+            except Exception:
+                last = "error"
+                continue
     raise HTTPException(status_code=503, detail=f"TTS unavailable ({last})")
