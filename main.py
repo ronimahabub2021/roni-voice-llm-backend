@@ -16,7 +16,11 @@ from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GEMINI_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_MODELS",
+    os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") + ",gemini-2.5-flash,gemini-2.0-flash",
+).split(",") if m.strip()]
+GEMINI_MODEL = GEMINI_MODELS[0] if GEMINI_MODELS else "gemini-2.5-flash-lite"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "15"))
 
@@ -37,6 +41,13 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+
+
+class ProviderError(Exception):
+    """Safe provider failure: HTTP status code only, never key/body."""
+    def __init__(self, status):
+        self.status = status
+        super().__init__(str(status))
 
 
 class Turn(BaseModel):
@@ -98,7 +109,7 @@ def rate_limited(ip: str) -> bool:
     return False
 
 
-async def ask_gemini(system: str, history: list[Turn], message: str) -> str:
+async def ask_gemini(system: str, history: list[Turn], message: str, model: str = None) -> str:
     contents = []
     for h in history[-6:]:
         role = "model" if h.role.lower().startswith("assist") else "user"
@@ -106,7 +117,7 @@ async def ask_gemini(system: str, history: list[Turn], message: str) -> str:
             contents.append({"role": role, "parts": [{"text": h.text[:500]}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent")
+           f"{model or GEMINI_MODEL}:generateContent")
     async with httpx.AsyncClient(timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
         r = await client.post(
             url,
@@ -117,9 +128,13 @@ async def ask_gemini(system: str, history: list[Turn], message: str) -> str:
                 "generationConfig": {"maxOutputTokens": 220, "temperature": 0.8},
             },
         )
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise ProviderError(r.status_code)
         data = r.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        raise ProviderError("parse")
 
 
 async def ask_groq(system: str, history: list[Turn], message: str) -> str:
@@ -136,15 +151,19 @@ async def ask_groq(system: str, history: list[Turn], message: str) -> str:
             json={"model": GROQ_MODEL, "messages": messages,
                   "max_tokens": 220, "temperature": 0.8},
         )
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise ProviderError(r.status_code)
         data = r.json()
-    return data["choices"][0]["message"]["content"].strip()
+    try:
+        return data["choices"][0]["message"]["content"].strip()
+    except Exception:
+        raise ProviderError("parse")
 
 
 @app.get("/")
 def health():
     chain = []
-    if GEMINI_API_KEY: chain.append({"provider":"gemini","model":GEMINI_MODEL})
+    if GEMINI_API_KEY: chain += [{"provider":"gemini","model":m} for m in GEMINI_MODELS]
     if GROQ_API_KEY: chain.append({"provider":"groq","model":GROQ_MODEL})
     return {"ok": True, "provider": chain[0]["provider"] if chain else "none — set GEMINI_API_KEY or GROQ_API_KEY",
             "model": chain[0]["model"] if chain else None, "fallback_chain": chain}
@@ -159,16 +178,27 @@ async def chat(body: ChatIn, request: Request):
     system = system_prompt(lang, body.emotion or "neutral", (body.name or "")[:60])
     providers = []
     if GEMINI_API_KEY:
-        providers.append(("gemini", GEMINI_MODEL, ask_gemini))
+        for m in GEMINI_MODELS:
+            providers.append(("gemini", m, lambda s_,h_,msg_,m=m: ask_gemini(s_,h_,msg_,m)))
     if GROQ_API_KEY:
         providers.append(("groq", GROQ_MODEL, ask_groq))
     attempted=[]
     for name, model, fn in providers:
-        attempted.append({"provider":name,"model":model})
+        entry = {"provider": name, "model": model}
+        attempted.append(entry)
         try:
             reply = await fn(system, body.history, body.message.strip())
             if reply:
+                entry["status"] = 200
                 return {"reply": reply[:700], "provider": name, "model": model, "attempted": attempted, "lang": lang}
+            entry["status"] = "empty"
+        except ProviderError as e:
+            entry["status"] = e.status  # status code only, no key/body
+            continue
+        except httpx.TimeoutException:
+            entry["status"] = "timeout"
+            continue
         except Exception:
-            continue  # try next provider, then honest fallback
+            entry["status"] = "error"
+            continue
     return {"reply": fallback_reply(lang), "provider": "fallback", "model": None, "attempted": attempted, "lang": lang}
