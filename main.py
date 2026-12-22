@@ -110,7 +110,16 @@ def system_prompt(lang: str, emotion: str, name: str) -> str:
         "e-Learning & Earning Ltd, BSc CSE Varendra University, NSDA Level 6 "
         "AI/ML. Never invent a price: pricing is a personal quote after a "
         "brief. Booking/contact handoff: WhatsApp 01305-826058, email "
-        "ronimahabub2021@gmail.com. If unsure, say so and offer the handoff."
+        "ronimahabub2021@gmail.com. If unsure, say so and offer the handoff. "
+        "Lead capture: if the client wants to book, hire, or discuss a "
+        "project, warmly collect one detail at a time across turns — their "
+        "name, what they need, and a preferred time — remembering what they "
+        "already told you from the conversation. When you have all three, "
+        "summarize them back and ask them to tap the WhatsApp chip below to "
+        "send it to Roni; never claim anything was sent or booked, Roni "
+        "confirms personally. Never repeat your previous reply or ask for a "
+        "detail the client already gave; always move the conversation "
+        "forward with a fresh, relevant response."
     )
 
 
@@ -228,7 +237,9 @@ async def chat(body: ChatIn, request: Request):
         except Exception:
             entry["status"] = "error"
             continue
-    return {"reply": fallback_reply(lang), "provider": "fallback", "model": None, "attempted": attempted, "lang": lang}
+    # No LLM answered: honest 503 so the frontend shows Retry instead of a
+    # canned/auto-generated answer pretending to be the assistant.
+    raise HTTPException(status_code=503, detail="LLM unavailable, please retry.")
 
 
 def _wav_from_pcm(pcm: bytes, rate: int = 24000) -> bytes:
