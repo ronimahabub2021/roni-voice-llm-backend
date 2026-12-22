@@ -5,12 +5,15 @@ Keys live ONLY in server environment variables (Render dashboard):
   GROQ_API_KEY    -> Groq (fallback provider)
 Never put a key in frontend code or chat.
 """
+import base64
 import os
+import struct
 import time
 from collections import defaultdict, deque
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -23,6 +26,12 @@ GEMINI_MODELS = [m.strip() for m in os.getenv(
 GEMINI_MODEL = GEMINI_MODELS[0] if GEMINI_MODELS else "gemini-3.5-flash-lite"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "15"))
+TTS_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_TTS_MODELS",
+    "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts",
+).split(",") if m.strip()]
+TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Aoede")  # soft, expressive female
+TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS", "30"))
 
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv(
@@ -53,6 +62,12 @@ class ProviderError(Exception):
 class Turn(BaseModel):
     role: str = "User"
     text: str = ""
+
+
+class TtsIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=700)
+    lang: str = "en"
+    emotion: str = "neutral"
 
 
 class ChatIn(BaseModel):
@@ -118,7 +133,7 @@ async def ask_gemini(system: str, history: list[Turn], message: str, model: str 
     contents.append({"role": "user", "parts": [{"text": message}]})
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{model or GEMINI_MODEL}:generateContent")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
         r = await client.post(
             url,
             headers={"x-goog-api-key": GEMINI_API_KEY},
@@ -144,7 +159,7 @@ async def ask_groq(system: str, history: list[Turn], message: str) -> str:
         if h.text.strip():
             messages.append({"role": role, "content": h.text[:500]})
     messages.append({"role": "user", "content": message})
-    async with httpx.AsyncClient(timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
         r = await client.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
@@ -166,7 +181,8 @@ def health():
     if GEMINI_API_KEY: chain += [{"provider":"gemini","model":m} for m in GEMINI_MODELS]
     if GROQ_API_KEY: chain.append({"provider":"groq","model":GROQ_MODEL})
     return {"ok": True, "provider": chain[0]["provider"] if chain else "none — set GEMINI_API_KEY or GROQ_API_KEY",
-            "model": chain[0]["model"] if chain else None, "fallback_chain": chain}
+            "model": chain[0]["model"] if chain else None, "fallback_chain": chain,
+            "tts": {"models": TTS_MODELS, "voice": TTS_VOICE} if GEMINI_API_KEY else None}
 
 
 @app.post("/chat")
@@ -202,3 +218,93 @@ async def chat(body: ChatIn, request: Request):
             entry["status"] = "error"
             continue
     return {"reply": fallback_reply(lang), "provider": "fallback", "model": None, "attempted": attempted, "lang": lang}
+
+
+def _wav_from_pcm(pcm: bytes, rate: int = 24000) -> bytes:
+    """Wrap raw 16-bit mono PCM in a WAV header browsers can play."""
+    byte_rate = rate * 2
+    header = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack(
+        "<IHHIIHH", 16, 1, 1, rate, byte_rate, 2, 16) + b"data" + struct.pack("<I", len(pcm))
+    return header + pcm
+
+
+async def ask_gemini_tts(text: str, lang: str, emotion: str, model: str) -> bytes:
+    style = (
+        "Speak as a warm, polite young Bangladeshi woman, natural and smooth "
+        "like a real human conversation, gentle smile in the voice, clear "
+        "Bangladeshi pronunciation. " if lang == "bn" else
+        "Speak as a warm, polite young Bangladeshi woman speaking English, "
+        "natural and smooth like a real human conversation, gentle smile "
+        "in the voice, soft Bangladeshi accent. ")
+    style += {
+        "frustrated": "Calm, apologetic and reassuring.",
+        "urgent": "Quick, clear and helpful.",
+        "sad": "Very gentle and caring.",
+        "confused": "Slow, clear and patient.",
+        "happy": "Bright and cheerful.",
+    }.get(emotion, "Friendly and relaxed.")
+    prompt = f"{style} Say exactly this, nothing more: {text}"
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:generateContent")
+    async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(TTS_TIMEOUT, connect=5.0)) as client:
+        r = await client.post(
+            url,
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "languageCode": "bn-BD" if lang == "bn" else "en-US",
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}},
+                    },
+                },
+            },
+        )
+        if r.status_code != 200:
+            raise ProviderError(r.status_code)
+        data = r.json()
+    try:
+        part = data["candidates"][0]["content"]["parts"][0]["inlineData"]
+        raw = base64.b64decode(part["data"])
+        mime = (part.get("mimeType") or "").lower()
+    except Exception:
+        raise ProviderError("parse")
+    if not raw:
+        raise ProviderError("empty")
+    if "wav" in mime or raw[:4] == b"RIFF":
+        return raw
+    rate = 24000
+    for token in mime.replace(";", " ").split():
+        if token.startswith("rate="):
+            try: rate = int(token[5:])
+            except ValueError: pass
+    return _wav_from_pcm(raw, rate)
+
+
+@app.post("/tts")
+async def tts(body: TtsIn, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    if rate_limited(ip):
+        raise HTTPException(status_code=429, detail="Too many requests, please wait a minute.")
+    if not GEMINI_API_KEY:
+        raise HTTPException(status_code=503, detail="TTS not configured")
+    lang = "bn" if body.lang == "bn" else "en"
+    text = " ".join(body.text.split())[:700]
+    last = "error"
+    for model in TTS_MODELS:
+        try:
+            audio = await ask_gemini_tts(text, lang, body.emotion or "neutral", model)
+            return Response(content=audio, media_type="audio/wav",
+                            headers={"X-TTS-Model": model, "X-TTS-Voice": TTS_VOICE,
+                                     "Cache-Control": "no-store"})
+        except ProviderError as e:
+            last = e.status
+            continue
+        except httpx.TimeoutException:
+            last = "timeout"
+            continue
+        except Exception:
+            last = "error"
+            continue
+    raise HTTPException(status_code=503, detail=f"TTS unavailable ({last})")
