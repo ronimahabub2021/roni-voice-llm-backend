@@ -6,6 +6,7 @@ Keys live ONLY in server environment variables (Render dashboard):
 Never put a key in frontend code or chat.
 """
 import base64
+import logging
 import os
 import struct
 import time
@@ -49,6 +50,8 @@ _http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(20.0, connect=5
 # fell back to its robotic built-in voice, so allow every origin. No cookies
 # or credentials are used; API keys remain server-side and rate limits apply.
 ALLOWED_ORIGINS = ["*"]
+
+logger = logging.getLogger("roni-voice-backend")
 
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))
 _hits: dict[str, deque] = defaultdict(deque)
@@ -166,7 +169,10 @@ async def ask_gemini(system: str, history: list[Turn], message: str, model: str 
             json={
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": contents,
-                "generationConfig": {"maxOutputTokens": 140, "temperature": 0.7, "thinkingConfig": {"thinkingBudget": 0}},
+                # Keep only widely-supported fields. thinkingConfig /
+                # thinkingBudget is rejected (400) by some models such as
+                # gemini-3.5-flash-lite, which took the whole chain to 503.
+                "generationConfig": {"maxOutputTokens": 140, "temperature": 0.7},
             },
     )
     if r.status_code != 200:
@@ -235,17 +241,31 @@ async def chat(body: ChatIn, request: Request):
                 entry["status"] = 200
                 return {"reply": reply[:700], "provider": name, "model": model, "attempted": attempted, "lang": lang}
             entry["status"] = "empty"
+            logger.warning("chat provider empty: provider=%s model=%s", name, model)
         except ProviderError as e:
-            entry["status"] = e.status  # status code only, no key/body
+            # Any provider status (incl. 400 from an unsupported field/model)
+            # falls through to the next model/provider instead of failing
+            # the whole request. Status code only — never key/body.
+            entry["status"] = e.status
+            logger.warning(
+                "chat provider failed, trying next: provider=%s model=%s status=%s",
+                name, model, e.status)
             continue
         except httpx.TimeoutException:
             entry["status"] = "timeout"
+            logger.warning(
+                "chat provider timeout, trying next: provider=%s model=%s",
+                name, model)
             continue
         except Exception:
             entry["status"] = "error"
+            logger.exception(
+                "chat provider error, trying next: provider=%s model=%s",
+                name, model)
             continue
     # No LLM answered: honest 503 so the frontend shows Retry instead of a
     # canned/auto-generated answer pretending to be the assistant.
+    logger.warning("chat all providers failed: attempted=%s", attempted)
     raise HTTPException(status_code=503, detail="LLM unavailable, please retry.")
 
 
