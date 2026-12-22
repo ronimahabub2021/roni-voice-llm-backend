@@ -18,9 +18,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GEMINI_MODELS = [m.strip() for m in os.getenv(
     "GEMINI_MODELS",
-    os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") + ",gemini-2.5-flash,gemini-2.0-flash",
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") + ",gemini-3.8-flash,gemini-flash-lite-latest",
 ).split(",") if m.strip()]
-GEMINI_MODEL = GEMINI_MODELS[0] if GEMINI_MODELS else "gemini-2.5-flash-lite"
+GEMINI_MODEL = GEMINI_MODELS[0] if GEMINI_MODELS else "gemini-3.5-flash-lite"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "15"))
 
