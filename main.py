@@ -25,7 +25,7 @@ GEMINI_MODELS = [m.strip() for m in os.getenv(
 ).split(",") if m.strip()]
 GEMINI_MODEL = GEMINI_MODELS[0] if GEMINI_MODELS else "gemini-3.5-flash-lite"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "15"))
+PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "10"))
 TTS_MODELS = [m.strip() for m in os.getenv(
     "GEMINI_TTS_MODELS",
     "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts",
@@ -39,7 +39,9 @@ TTS_VOICES = [v.strip() for v in os.getenv(
 # De-duplicate while preserving order (env may already contain Kore).
 TTS_VOICES = list(dict.fromkeys(TTS_VOICES)) or ["Aoede", "Kore"]
 TTS_VOICE = TTS_VOICES[0]
-TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS", "30"))
+TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT_SECONDS", "20"))
+_tts_cache: dict = {}  # greeting/short-line audio cache (in-memory)
+_http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(20.0, connect=5.0))
 
 # This is a public portfolio widget and may be opened from GitHub Pages, a
 # custom domain, localhost, or directly as a local file (Origin: null).
@@ -99,7 +101,7 @@ def system_prompt(lang: str, emotion: str, name: str) -> str:
         "Roni, his title, services, projects or training unless the client "
         "asks about them, and never repeat such details in later replies. "
         "For small talk, just chat naturally like a person. "
-        f"Reply only in {language}, mirroring the client. Max 60 words, no "
+        f"Reply only in {language}, mirroring the client. Max 45 words, 1-2 short sentences, no "
         "markdown, no URLs, no lists — this will be spoken aloud. "
         f"Client emotion right now: {emotion}. Be empathetic: frustrated -> "
         "apologize and reassure; urgent -> quick and clear; sad/worried -> "
@@ -151,26 +153,25 @@ def rate_limited(ip: str) -> bool:
 
 async def ask_gemini(system: str, history: list[Turn], message: str, model: str = None) -> str:
     contents = []
-    for h in history[-6:]:
+    for h in history[-4:]:
         role = "model" if h.role.lower().startswith("assist") else "user"
         if h.text.strip():
             contents.append({"role": role, "parts": [{"text": h.text[:500]}]})
     contents.append({"role": "user", "parts": [{"text": message}]})
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{model or GEMINI_MODEL}:generateContent")
-    async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0)) as client:
-        r = await client.post(
-            url,
+    r = await _http.post(
+            url, timeout=httpx.Timeout(PROVIDER_TIMEOUT, connect=5.0),
             headers={"x-goog-api-key": GEMINI_API_KEY},
             json={
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": contents,
-                "generationConfig": {"maxOutputTokens": 220, "temperature": 0.8},
+                "generationConfig": {"maxOutputTokens": 140, "temperature": 0.7, "thinkingConfig": {"thinkingBudget": 0}},
             },
-        )
-        if r.status_code != 200:
-            raise ProviderError(r.status_code)
-        data = r.json()
+    )
+    if r.status_code != 200:
+        raise ProviderError(r.status_code)
+    data = r.json()
     try:
         return data["candidates"][0]["content"]["parts"][0]["text"].strip()
     except Exception:
@@ -179,7 +180,7 @@ async def ask_gemini(system: str, history: list[Turn], message: str, model: str 
 
 async def ask_groq(system: str, history: list[Turn], message: str) -> str:
     messages = [{"role": "system", "content": system}]
-    for h in history[-6:]:
+    for h in history[-4:]:
         role = "assistant" if h.role.lower().startswith("assist") else "user"
         if h.text.strip():
             messages.append({"role": role, "content": h.text[:500]})
@@ -189,7 +190,7 @@ async def ask_groq(system: str, history: list[Turn], message: str) -> str:
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
             json={"model": GROQ_MODEL, "messages": messages,
-                  "max_tokens": 220, "temperature": 0.8},
+                  "max_tokens": 140, "temperature": 0.7},
         )
         if r.status_code != 200:
             raise ProviderError(r.status_code)
@@ -339,6 +340,12 @@ async def tts(body: TtsIn, request: Request):
         raise HTTPException(status_code=503, detail="TTS not configured")
     lang = "bn" if body.lang == "bn" else "en"
     text = " ".join(body.text.split())[:700]
+    cache_key = (text, lang, body.emotion or "neutral")
+    if len(text) <= 80 and cache_key in _tts_cache:
+        audio, model, voice = _tts_cache[cache_key]
+        return Response(content=audio, media_type="audio/wav",
+                        headers={"X-TTS-Model": model, "X-TTS-Voice": voice,
+                                 "Cache-Control": "public, max-age=86400"})
     last = "error"
     # Try the warm Aoede voice across models first, then Kore as a genuine
     # female fallback. This avoids one unavailable voice forcing the
@@ -348,10 +355,12 @@ async def tts(body: TtsIn, request: Request):
             try:
                 audio = await ask_gemini_tts(
                     text, lang, body.emotion or "neutral", model, voice)
+                if len(text) <= 80:
+                    _tts_cache[cache_key] = (audio, model, voice)
                 return Response(content=audio, media_type="audio/wav",
                                 headers={"X-TTS-Model": model,
                                          "X-TTS-Voice": voice,
-                                         "Cache-Control": "no-store"})
+                                         "Cache-Control": "public, max-age=86400" if len(text) <= 80 else "no-store"})
             except ProviderError as e:
                 last = e.status
                 continue
